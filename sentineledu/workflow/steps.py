@@ -46,7 +46,12 @@ STEP_ORDER = [INTEGRITY_PRECHECK, DOCUMENT_UNDERSTANDING, EXTRACTION_GATE, EVALU
 
 
 def as_judge_flag(f: IntegrityFlag) -> Flag:
-    return Flag(code=f.code, severity=f.severity, question_id=f.question_id, message=f.message)
+    """The Judge sees what kind of duplicate was found, never who the other student is: the stored
+    message names students, and the Judge prompt goes to Gemini (D-30 security pass)."""
+    where = f" in {f.question_id}" if f.question_id else ""
+    sim = f" (similarity {f.similarity:.2f})" if f.similarity is not None else ""
+    return Flag(code=f.code, severity=f.severity, question_id=f.question_id,
+                message=f"This submission resembles another submission in the class{where}{sim}.")
 
 
 class StepFailed(RuntimeError):

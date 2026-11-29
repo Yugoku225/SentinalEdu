@@ -19,6 +19,8 @@ from sentineledu.workflow.steps import WorkflowDeps
 DEPS_FACTORY: Callable[[], WorkflowDeps] | None = None
 
 PAGES = {
+    "teacher_home": "sentineledu/ui/pages/teacher_home.py",
+    "rubric": "sentineledu/ui/pages/assignments.py",
     "assignments": "sentineledu/ui/pages/assignments.py",
     "submit": "sentineledu/ui/pages/submit.py",
     "extraction_review": "sentineledu/ui/pages/extraction_review.py",
@@ -63,14 +65,17 @@ def remembered(key: str) -> str | None:
     return st.query_params.get(key) or st.session_state.get(f"selected_{key}")
 
 
-def pick_assignment(label: str = "Assignment", *, container=st) -> str | None:
-    assignments = storage().list_assignments()
-    if not assignments:
-        container.info("No assignments yet. Create one on the **Assignments & Rubrics** page.")
+def pick_assignment(choices: Sequence, label: str = "Assignment", *, container=st) -> str | None:
+    """Select one of `choices` (the assignments the logged-in teacher manages, from the portal)."""
+    titles = {a.assignment_id: a.title for a in choices}
+    ids = list(titles)
+    if not ids:
+        container.info("You have no assignments yet. Create one on **Classes & Assignments**.")
         return None
     wanted = remembered("assignment")
-    index = assignments.index(wanted) if wanted in assignments else 0
-    choice = container.selectbox(label, assignments, index=index, key="pick_assignment")
+    index = ids.index(wanted) if wanted in ids else 0
+    choice = container.selectbox(label, ids, index=index, key="pick_assignment",
+                                 format_func=lambda i: f"{titles[i]} ({i})" if titles[i] != i else i)
     _remember("assignment", choice)
     return choice
 
@@ -80,15 +85,21 @@ def submission_label(sub: Submission) -> str:
     return f"{who} · {sub.submission_id} · {sub.status.value}"
 
 
-def pick_submission(submissions: Sequence[Submission], label: str = "Submission", *, container=st) -> Submission | None:
+def pick_submission(submissions: Sequence[Submission], label: str = "Submission", *, container=st,
+                    label_for: Callable[[Submission], str] | None = None) -> Submission | None:
     if not submissions:
         return None
     by_id = {s.submission_id: s for s in submissions}
     ids = list(by_id)
     wanted = remembered("submission")
     index = ids.index(wanted) if wanted in ids else 0
-    choice = container.selectbox(label, ids, index=index, format_func=lambda i: submission_label(by_id[i]),
-                                 key="pick_submission")
+
+    def fmt(i: str) -> str:
+        sub = by_id[i]
+        if label_for is None:
+            return submission_label(sub)
+        return f"{label_for(sub)} · attempt {sub.attempt} · {sub.status.value}"
+    choice = container.selectbox(label, ids, index=index, format_func=fmt, key="pick_submission")
     _remember("submission", choice)
     return by_id[choice]
 
@@ -100,3 +111,11 @@ def go(page: str, *, submission_id: str | None = None, assignment_id: str | None
     if assignment_id:
         st.session_state["selected_assignment"] = assignment_id
     st.switch_page(PAGES[page])
+
+
+def require_rubric(portal, assignment_id: str) -> None:
+    """Stop the page with a clear note when the assignment has no rubric yet (nothing can be graded)."""
+    if portal.rubric(assignment_id) is None:
+        st.info("This assignment has no rubric yet. Add one on **Rubric & References**; until then nothing "
+                "can be graded or published.")
+        st.stop()

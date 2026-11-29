@@ -252,6 +252,12 @@ Two checks confirm this: an integration test where the same submission gets iden
 
 **Rubric quick form:** each question gets one full/partial/none criterion through `from_simple_model_answer`. Rubrics with several criteria per question are imported as JSON, and validation errors are shown verbatim.
 
+**Creating vs updating (added 2026-11-21 after teacher feedback):** the page now has two modes.
+- **➕ New assignment:** the id field sits outside the form, so a duplicate id shows a warning as you type. Saving is refused for an id that already exists, from the quick form or from JSON.
+- **Update the rubric:** the id is locked to the selected assignment, and a JSON file with a different `assignment_id` is refused.
+
+Before this, typing an existing id into the create form silently saved a new version of that assignment's rubric.
+
 **Teacher review:**
 - The final-marks form starts from the Judge's recommendation.
 - A reason box unlocks when a mark changes. **Approve & Finalise** stays disabled until the reviewer name is entered and every changed mark has a reason.
@@ -281,6 +287,51 @@ This would have crashed the dashboard, CLI or legacy page whenever the TrOCR fal
 **Decision (coverage):** added `pytest-cov==7.1.0` as a dev dependency. Overall coverage is 92%; every `services/` and `schemas/` module is at 86% or more.
 
 **Decision (demo assets):** the two demo pages (a planted near-duplicate pair) and a two-page reference PDF are committed under `data/demo/` (400 KB). They are rendered once, so the demo needs no macOS fonts. `scripts/seed_demo.py --reset` removes the database, uploads, indexes and references, but keeps `storage/cache/`, so re-seeding costs no Gemini quota.
+
+## D-30 Role-based dashboards — *Accepted 2026-11-21 (user approved the proposal and recommended defaults)*
+**Decision (layers):**
+- Pages call **portals** (`teacher_portal`, `student_portal`), and portals call the existing services.
+- Every portal function takes the authenticated user and checks role and ownership itself. Hiding a widget is never the protection.
+- Student portal functions return **student views**. These never include evaluator or Judge reasoning, integrity flags, extraction internals or unpublished marks.
+
+**Decisions taken with the user:**
+1. **Visibility.** Students join a **class** with a teacher-issued join code, and registration requires a valid code. They see only published assignments of their classes.
+2. **Teacher accounts** are created by an admin from the CLI (`create-teacher`); teachers cannot register themselves. An assignment can optionally have co-teachers (`assignment_staff`).
+3. **Sessions.** Streamlit 1.50 can read cookies but not set them, so the session lives in `st.session_state`, backed by a hashed, expiring token in `auth_sessions`. A browser refresh asks you to log in again; no work is lost, because everything is in SQLite. `st.login` was rejected: it only supports OIDC providers, not password registration.
+4. **Grading runs in the background** on upload: one worker thread in the Streamlit process runs the unchanged workflow. No Celery or Redis (D-23).
+5. **Resubmission** is allowed until the deadline, and the latest attempt is the one graded (`is_current`). Late uploads are accepted only if the assignment allows them, and are flagged `is_late`.
+6. **Student feedback** is the Judge's student feedback, which the teacher can edit before publishing (`teacher_decisions.student_feedback`). **Approval is separate from publishing**: students see nothing until `published_at` is set.
+
+**Account events (R2):** logins, failures, lockouts, logouts and password changes are recorded in a separate `account_events` table. `audit_log` requires a submission id, which account events don't have.
+
+**Security pass (R12, 2026-11-21).** Checked and covered by tests:
+
+| # | Check | Result |
+|---|---|---|
+| 1 | Passwords | scrypt with a salt per user, constant-time comparison, policy enforced |
+| 2 | Login | one generic error, timing evened out for unknown e-mails, lockout after repeated failures |
+| 3 | Sessions | hashed tokens with expiry, checked on every page run; logout, a disabled account or a password change revokes them; all session state is cleared at login |
+| 4 | Role on every page | each page calls `teacher_portal()` or `student_portal()` before showing anything, and navigation registers only the role's pages |
+| 5 | Ownership in every portal method | another user's ids get the same "not found or no access" error as ids that don't exist |
+| 6 | URL parameters | `?assignment=` and `?submission=` are only honoured when they refer to something the user is allowed to see |
+| 7 | Students | never see agent reasoning, flags, model answers, rubric levels, override reasons or unpublished marks; tested with marker strings |
+| 8 | Uploads | type detected from the bytes; size and page limits; stored as `pageNN.<ext>`; a failed insert removes the copied files; reference and model-answer file names reduced to the base name; assignment ids restricted to `[A-Za-z0-9_.-]` |
+| 9 | Display names | **Fixed in this pass:** limited to letters, digits and simple separators, so no Markdown or HTML can be injected into other people's pages. The only `unsafe_allow_html` is the answer box, which escapes its text |
+| 10 | Data sent to Gemini | **Fixed in this pass:** exact-duplicate messages named both students, and they went into the Judge prompt. The Judge now gets a name-free version |
+| 11 | Concurrency | WAL mode, a busy timeout, compare-and-set status changes, and a single grading worker |
+
+**Not addressed (out of scope for the demo):**
+- no e-mail verification or self-service password reset (an admin uses the CLI);
+- no rate limit on registration (a valid join code is required, and there are about 8×10¹¹ possible codes);
+- no HTTPS: run behind a TLS-terminating proxy if it is exposed beyond `localhost`;
+- a refresh logs you out (decision 3).
+
+**Security baseline:**
+- Passwords use `hashlib.scrypt` (standard library) with a 16-byte salt per user, compared with `hmac.compare_digest`.
+- Accounts lock temporarily after repeated failures.
+- Session tokens come from `secrets.token_urlsafe(32)` and only their SHA-256 is stored.
+- Uploads are stored as `pageNN.<ext>`, so the original name is dropped; this also keeps student names out of Gemini prompts. Size and page limits apply, and the type is detected from the bytes.
+- The SQLite database runs in WAL mode with a busy timeout, for several users at once.
 
 ## D-23 Explicitly rejected for this project
 | Option | Reason |

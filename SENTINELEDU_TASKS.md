@@ -195,7 +195,7 @@ Mark a task `[x]` only after its AC has been verified. A phase is complete when 
   Deps: all · AC: `pytest --cov` report.
 - [x] **9.2 Integration tests**: workflow with fakes covering happy path, gate stop, resume, duplicate, Gemini failure → TrOCR fallback.
   Deps: 6.x, 7.x · AC: all pass offline.
-- [ ] **9.3 E2E live test**: `pytest -m live tests/e2e/` runs 3 gold submissions through the CLI and asserts structure, status and bounds (not exact marks).
+- [x] **9.3 E2E live test**: `pytest -m live tests/e2e/` runs 3 gold submissions through the CLI and asserts structure, status and bounds (not exact marks).
   Deps: 6.5 · AC: passes with a valid key.
 - [ ] **9.4 Accuracy report**: `docs/results.md` covers OCR CER/WER (Gemini vs TrOCR), segmentation accuracy, mark MAE/agreement (SentinelEdu vs legacy vs teacher), Judge seeded-error detection, integrity precision/recall, and latency and API calls per submission.
   Deps: 3.8, 4.8, 5.5, 7.3 · AC: every table is filled in with real numbers.
@@ -218,8 +218,40 @@ Mark a task `[x]` only after its AC has been verified. A phase is complete when 
 > | 9.7 legacy | 3 legacy tests pass |
 >
 > **Still open:**
-> - **9.3** is written but has not passed yet. The first runs found three problems, all fixed: a fixture scope error in the test, and two kinds of output leaking into the CLI's JSON (Agno's logs and the legacy TrOCR code's prints). It then hit the daily free-tier quota. Re-run `pytest -m live tests/e2e/` when the quota resets.
+> - **9.3 passed on 2026-11-29**: 3/3 synthetic submissions through `python -m sentineledu.cli assess` with Gemini, in 102 s. It used to be: written but not passed yet. The first runs found three problems, all fixed: a fixture scope error in the test, and two kinds of output leaking into the CLI's JSON (Agno's logs and the legacy TrOCR code's prints). It then hit the daily free-tier quota. Re-run `pytest -m live tests/e2e/` when the quota resets.
 > - **9.4** has every table filled with synthetic numbers. The gold-set column needs task 1.6.
+
+---
+
+## Phase 10 — Student & Teacher Dashboards (approved 2026-11-21)
+
+An enhancement, not a rebuild. It keeps the three agents, the Agno workflow, OCR and the scoring rules unchanged. Each step ends with the full suite green. Design: DECISIONS D-30.
+
+- [x] **R1 Schema and storage hardening**: migrate to the new tables (users, auth_sessions, classes, class_members, assignments, assignment_staff, model_answer_files) and add columns to submissions, teacher_decisions and audit_log. Turn on WAL mode with a busy timeout. Store uploads as `pageNN.<ext>` so original file names never reach Gemini.
+  AC: the migration runs on an existing database (current and demo) without data loss; all existing tests pass.
+- [x] **R2 Auth service** (`services/auth.py`): scrypt password hashes, lockout after repeated failures, hashed expiring session tokens, logout. A `create-teacher` CLI command.
+  AC: unit tests for hashing, a wrong password, lockout, expiry and a revoked token.
+- [x] **R3 Classes and assignments service**: classes with join codes; assignments as draft, published or closed, with instructions, a deadline and late-submission policy; co-teachers; model-answer files. Migrate the existing rubric-only assignments.
+  AC: unit tests.
+- [x] **R4 Portals** (`services/teacher_portal.py`, `services/student_portal.py`): every read and write is checked for role and ownership, and student views exclude agent reasoning and unpublished marks.
+  AC: tests where a user passes someone else's ids and is refused.
+- [x] **R5 Login, registration and role-based navigation.**
+  AC: AppTest shows each role only its own pages.
+- [x] **R6 Teacher assignment editor**: instructions, deadline, model answers, rubric, references, publish.
+  AC: AppTest.
+- [x] **R7 Student assignments and upload**: deadlines, late uploads, resubmission, status tracking.
+  AC: AppTest.
+- [x] **R8 Background assessment worker**: one worker thread in the Streamlit process that runs the unchanged workflow.
+  AC: integration test with fake agents.
+- [x] **R9 Teacher review pages**, limited to the teacher's assignments: submissions, an agent monitor with retry, reading review, evaluation and Judge reasoning, marks with justification.
+  AC: AppTest plus access checks.
+- [x] **R10 Publish results and the class summary.**
+  AC: AppTest.
+- [x] **R11 Student results and history**: visible only once published, using the teacher-approved feedback.
+  AC: AppTest shows nothing before publication.
+- [x] **R12 Security pass, docs and a live run.**
+  AC: checklist completed; a live run with Gemini.
+  > **Status 2026-11-21:** the checklist is done (DECISIONS D-30 security table). It fixed two issues: student names reaching the Judge prompt, and Markdown in display names. Docs are updated: README, the teacher and student guide, the demo script and the seed. **Live run done 2026-11-28:** `seed_demo.py` with real Gemini reached every expected state. The teacher approved and published one result through the portal; the student saw marks and feedback with no internals; another student got "not found". The seed took 872 s, over the 10-minute target of task 9.6, because of Gemini load: one submission took 430 s on retries, and the fallback model was returning 503.
 
 ---
 

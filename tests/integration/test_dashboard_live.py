@@ -23,13 +23,23 @@ def test_submit_review_approve_export_with_gemini(live_settings, tmp_path):
     deps.rag.ingest(RUBRIC.assignment_id, [NOTES])
     sid = deps.storage.create_submission(RUBRIC.assignment_id, [PAGE], student_ref="LIVE1").submission_id
     state.DEPS_FACTORY = lambda: deps
+    from sentineledu.services.auth import AuthService
+    from sentineledu.services.courses import CourseService
+    auth = AuthService(deps.storage)
+    teacher = auth.create_user("live@school.org", "teacher pass", "Live Tester", "teacher")
+    CourseService(deps.storage).adopt_unowned_assignments(teacher.user_id)
+    token = auth.start_session(teacher)
     try:
-        at = AppTest.from_file(str(PAGES / "submit.py"), default_timeout=600).run()
+        at = AppTest.from_file(str(PAGES / "submit.py"), default_timeout=600)
+        at.session_state["auth_token"] = token
+        at.run()
         next(b for b in at.button if b.label == "Run again").click().run()
         assert not at.exception, [e.value for e in at.exception]
         assert deps.storage.get_submission(sid).status == S.PENDING_TEACHER_REVIEW
 
-        at = AppTest.from_file(str(PAGES / "teacher_review.py"), default_timeout=120).run()
+        at = AppTest.from_file(str(PAGES / "teacher_review.py"), default_timeout=120)
+        at.session_state["auth_token"] = token
+        at.run()
         assert not at.exception
         assert "<mark>" in " ".join(m.value for m in at.markdown)  # real evidence quotes highlighted
         at.text_input(key="reviewer_name").set_value("Live Tester").run()

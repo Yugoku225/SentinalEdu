@@ -8,23 +8,26 @@ import pandas as pd
 import streamlit as st
 
 from sentineledu.services.duplicate import similarity_matrix
+from sentineledu.ui import auth as auth_ui
 from sentineledu.ui import components, state
 
 st.title("Integrity")
 st.caption("Duplicate and near-duplicate answers within an assignment. Flags inform the teacher; they never change marks.")
+portal = auth_ui.teacher_portal()  # stops the page unless a teacher is logged in (D-30)
 deps = state.deps()
 storage = deps.storage
 
-assignment = state.pick_assignment()
+assignment = state.pick_assignment(portal.assignments())
 if not assignment:
     st.stop()
+state.require_rubric(portal, assignment)
 rubric = storage.get_rubric(assignment)
-subs = {s.submission_id: s for s in storage.list_submissions(assignment)}
+subs = {s.submission_id: s for s in portal.submissions(assignment)}
 
 
 def who(sid: str) -> str:
     s = subs.get(sid)
-    return f"{s.student_ref or sid}" if s else sid
+    return portal.student_name(s) if s else sid
 
 
 # --- flagged pairs (one row per pair) ---------------------------------------------------------
@@ -70,7 +73,7 @@ with st.spinner("Comparing answers…"):
 if len(members) < 2:
     st.info("Need at least two transcribed submissions to compare.")
     st.stop()
-names = [f"{m.student_ref or m.submission_id} ({m.submission_id[:6]})" for m in members]
+names = [f"{portal.student_name(m)} ({m.submission_id[:6]})" for m in members]
 flagged_pairs = {tuple(sorted((a, b))) for (code, q, a, b) in pairs if q in (qid, None)}
 cells = []
 for i, a in enumerate(members):

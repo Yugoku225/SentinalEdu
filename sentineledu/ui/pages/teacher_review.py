@@ -3,28 +3,31 @@
 Everything the teacher needs to approve marks: per criterion the evaluator's level and marks, the quotes
 (highlighted in the answer, with whether they verified), cited reference chunks, the Judge's verdict and
 recommendation, and all flags. The final-marks form starts from the recommendation; any change needs a
-reason, and **Approve & Finalise** stays disabled until the reviewer is named and every change has one.
+reason, and **Approve & Finalise** stays disabled until every change has one. The logged-in teacher is the
+reviewer (Phase 10). After approval the teacher can edit the student feedback and publish the result.
 """
 import pandas as pd
 import streamlit as st
 
 from sentineledu.schemas.submission import SubmissionStatus as S
 from sentineledu.services.storage import FinalizationError, IllegalTransitionError
+from sentineledu.ui import auth as auth_ui
 from sentineledu.ui import components, state
-from sentineledu.workflow.actions import approve, request_reevaluation
 
 st.title("Teacher Review")
+portal = auth_ui.teacher_portal()  # stops the page unless a teacher is logged in (D-30)
 deps = state.deps()
 storage = deps.storage
 
-assignment = state.pick_assignment()
+assignment = state.pick_assignment(portal.assignments())
 if not assignment:
     st.stop()
+state.require_rubric(portal, assignment)
 order = {S.PENDING_TEACHER_REVIEW: 0, S.FINALIZED: 1}
-subs = [s for s in storage.list_submissions(assignment) if s.status in order]
+subs = [s for s in portal.submissions(assignment, current_only=True) if s.status in order]
 subs.sort(key=lambda s: (order[s.status], s.created_at))
 st.caption(f"{sum(s.status == S.PENDING_TEACHER_REVIEW for s in subs)} submission(s) waiting for approval.")
-sub = state.pick_submission(subs)
+sub = state.pick_submission(subs, label_for=portal.student_name)
 if sub is None:
     st.info("Nothing to review yet: submissions appear here once they reach PENDING_TEACHER_REVIEW.")
     st.stop()
@@ -33,12 +36,9 @@ if msg := st.session_state.pop("review_msg", None):
     st.success(msg)
 
 sid = sub.submission_id
-rubric = storage.get_rubric(sub.assignment_id)
-ext = storage.get_extraction(sid)
-evaluation = storage.latest_evaluation(sid)
-report = storage.latest_judge_report(sid)
-decision = storage.get_decision(sid)
-integrity = storage.integrity_flags(sid)
+bundle = portal.review_bundle(sid)  # access-checked: only assignments this teacher manages
+rubric, ext, evaluation, report = bundle.rubric, bundle.extraction, bundle.evaluation, bundle.report
+decision, integrity = bundle.decision, bundle.integrity
 if evaluation is None or report is None:
     st.error("This submission has no evaluation and judge report. Re-run it from the Submit page.")
     st.stop()
@@ -47,7 +47,7 @@ if deps.rag.has_index(sub.assignment_id):
     chunk_text = {c.chunk_id: c for c in deps.rag.chunks(sub.assignment_id)}
 
 # --- header ------------------------------------------------------------------------------------
-st.markdown(f"**{sub.student_ref or 'No student ref'}** · `{sid}` · {components.status_badge(sub.status)} · "
+st.markdown(f"**{bundle.student_name}** · attempt {sub.attempt}{' · late' if sub.is_late else ''} · `{sid}` · {components.status_badge(sub.status)} · "
             f"graded by {evaluation.model_id}, reviewed by {report.model_id}")
 c1, c2, c3 = st.columns(3)
 c1.metric("Evaluator (Agent 2)", f"{evaluation.total:g} / {evaluation.max_total:g}")
@@ -128,9 +128,40 @@ if decision:
     st.subheader("Finalised")
     st.write(f"Approved by **{decision.reviewer}** on {decision.approved_at:%Y-%m-%d %H:%M} UTC — total {decision.total:g}.")
     for o in decision.overrides:
-        st.write(f"- {o.question_id}/{o.criterion_id}: {o.from_marks:g} → {o.to_marks:g} — {o.reason}")
+        st.write(f"- {o.question_id}/{o.criterion_id}: {o.from_marks:g} → {o.to_marks:g} — {o.reason} *(not shown to the student)*")
     if decision.teacher_comment:
-        st.write(f"Comment: {decision.teacher_comment}")
+        st.write(f"Comment to the student: {decision.teacher_comment}")
+
+    if bundle.published_at:
+        st.success(f"Published to the student on {bundle.published_at[:16].replace('T', ' ')} UTC.")
+        st.stop()
+
+    st.subheader("Feedback for the student")
+    st.caption("This is exactly what the student will see with their marks. Edit it if needed, then publish. "
+               "One point per line.")
+    fb = bundle.student_feedback or {"summary": report.summary_feedback if report else "", "questions": []}
+    by_q = {q["question_id"]: q for q in fb.get("questions", [])}
+    summary = st.text_area("Overall feedback", value=fb.get("summary", ""), key=f"fb_summary_{sid}")
+    edited = []
+    for q in rubric.questions:
+        cur = by_q.get(q.question_id, {})
+        with st.expander(f"{q.question_id} — {q.prompt}"):
+            strengths = st.text_area("What went well", value="\n".join(cur.get("strengths", [])), key=f"fb_s_{sid}_{q.question_id}")
+            improvements = st.text_area("To improve", value="\n".join(cur.get("improvements", [])), key=f"fb_i_{sid}_{q.question_id}")
+            next_steps = st.text_area("Next steps", value="\n".join(cur.get("next_steps", [])), key=f"fb_n_{sid}_{q.question_id}")
+        edited.append({"question_id": q.question_id, "strengths": strengths.splitlines(),
+                       "improvements": improvements.splitlines(), "next_steps": next_steps.splitlines()})
+    new_fb = {"summary": summary, "questions": edited}
+    c1, c2 = st.columns(2)
+    if c1.button("Save feedback", key="save_feedback"):
+        portal.edit_student_feedback(sid, new_fb)
+        st.session_state["review_msg"] = "Feedback saved."
+        st.rerun()
+    if c2.button("Publish result to student", type="primary", key="publish_one"):
+        portal.edit_student_feedback(sid, new_fb)
+        portal.publish_results(sub.assignment_id, [sid])
+        st.session_state["review_msg"] = f"Published {bundle.student_name}'s result."
+        st.rerun()
     st.stop()
 
 st.subheader("Final marks")
@@ -156,12 +187,11 @@ for q in rubric.questions:
 
 total = sum(m for crits in recommended.values() for m in crits.values()) + sum(m - recommended.get(q, {}).get(c, 0.0) for (q, c), (m, _) in changes.items())
 st.metric("Final total", f"{total:g} / {rubric.max_total:g}")
-reviewer = st.text_input("Reviewer name", key="reviewer_name")
-comment = st.text_area("Comment for the record (optional)", key=f"comment_{sid}")
+st.caption(f"Reviewer: **{portal.user.display_name}** (you). Reasons for changes stay with the teacher; "
+           "the student sees the marks, the feedback and your comment.")
+comment = st.text_area("Comment to the student (optional, shown with the result)", key=f"comment_{sid}")
 
 blockers = []
-if not reviewer.strip():
-    blockers.append("enter the reviewer name")
 if missing_reasons:
     blockers.append("give a reason for " + ", ".join(missing_reasons))
 if blockers:
@@ -170,15 +200,16 @@ if blockers:
 left, right = st.columns([1, 1])
 if left.button("Approve & Finalise", type="primary", disabled=bool(blockers), key="approve"):
     try:
-        d = approve(storage, sid, reviewer.strip(), changes=changes, teacher_comment=comment.strip())
+        d = portal.approve(sid, changes=changes, teacher_comment=comment.strip())
     except (FinalizationError, ValueError) as e:
         st.error(str(e))
     else:
-        st.session_state["review_msg"] = f"Finalised {sid} with {d.total:g}/{rubric.max_total:g}."
+        st.session_state["review_msg"] = (f"Finalised {bundle.student_name}'s marks: {d.total:g}/{rubric.max_total:g}. "
+                                          "Check the feedback below, then publish it to the student.")
         st.rerun()
 if right.button("Send back for re-evaluation", key="reevaluate"):
     try:
-        request_reevaluation(storage, sid)
+        portal.request_reevaluation(sid)
     except IllegalTransitionError as e:
         st.error(str(e))
     else:

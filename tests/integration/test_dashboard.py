@@ -25,18 +25,29 @@ PAGE2 = PAGE.with_name("syn_03_blank_out_of_order_p1.jpg")
 TIMEOUT = 120
 
 
+TOKEN = {}
+
+
 @pytest.fixture
 def use_deps():
-    """Point the dashboard at the given WorkflowDeps for the duration of a test."""
+    """Point the dashboard at the given WorkflowDeps and log in a teacher who owns the sample assignment."""
     def install(deps):
+        from sentineledu.services.auth import AuthService
+        from sentineledu.services.courses import CourseService
         state.DEPS_FACTORY = lambda: deps
+        auth = AuthService(deps.storage)
+        teacher = auth.create_user("teacher@school.org", "teacher pass", "Ms Rao", "teacher")
+        CourseService(deps.storage).adopt_unowned_assignments(teacher.user_id)
+        TOKEN["teacher"] = auth.start_session(teacher)
         return deps
     yield install
     state.DEPS_FACTORY = None
+    TOKEN.clear()
 
 
 def page(name: str, **query) -> AppTest:
     at = AppTest.from_file(str(PAGES / f"{name}.py"), default_timeout=TIMEOUT)
+    at.session_state["auth_token"] = TOKEN["teacher"]
     for k, v in query.items():
         at.query_params[k] = v
     return at.run()
@@ -54,10 +65,12 @@ def button(at: AppTest, label: str):
 
 def test_shell_shows_all_pages_and_runs_the_legacy_app_unchanged(use_deps, tmp_path):
     use_deps(make_deps(tmp_path))
-    at = AppTest.from_file(str(PROJECT_ROOT / "streamlit_app.py"), default_timeout=300).run()
+    at = AppTest.from_file(str(PROJECT_ROOT / "streamlit_app.py"), default_timeout=300)
+    at.session_state["auth_token"] = TOKEN["teacher"]
+    at.run()
     no_errors(at)
-    assert at.title[0].value == "Assignments & Rubrics"  # default page
-    for p in ["submit", "extraction_review", "teacher_review", "integrity", "results"]:
+    assert at.title[0].value == "Classes & Assignments"  # teacher default page
+    for p in ["assignments", "submit", "extraction_review", "teacher_review", "integrity", "results"]:
         at.switch_page(f"sentineledu/ui/pages/{p}.py").run()
         no_errors(at)
     at.switch_page("app.py").run()
@@ -68,43 +81,18 @@ def test_shell_shows_all_pages_and_runs_the_legacy_app_unchanged(use_deps, tmp_p
 
 # --- 8.2 assignments & rubrics ----------------------------------------------------------------
 
-def test_rubric_built_in_the_form_loads_identically_through_the_service(use_deps, tmp_path):
-    deps = use_deps(make_deps(tmp_path, store_rubric=False))
-    at = page("assignments")
-    no_errors(at)
-    at.number_input(key="qf_n").set_value(2).run()
-    at.text_input(key="qf_id").set_value("bio_unit2")
-    at.text_input(key="qf_title").set_value("Unit 2 quiz")
-    answers = [("Q1", "Define osmosis.", 3.0, "Osmosis is the movement of water across a partially permeable membrane."),
-               ("Q2", "Name the site of respiration.", 2.0, "Respiration happens in the mitochondria.")]
+# Rubric creation and assignment management moved to tests/integration/test_teacher_home.py (Phase 10 R6).
+ANSWERS_2Q = [("Q1", "Define osmosis.", 3.0, "Osmosis is the movement of water across a partially permeable membrane."),
+              ("Q2", "Name the site of respiration.", 2.0, "Respiration happens in the mitochondria.")]
+
+
+def fill_quick_form(at, prefix, answers):
+    at.number_input(key=f"{prefix}_n").set_value(len(answers)).run()
     for i, (qid, prompt, marks, model) in enumerate(answers):
-        at.text_input(key=f"qf_qid_{i}").set_value(qid)
-        at.text_input(key=f"qf_prompt_{i}").set_value(prompt)
-        at.number_input(key=f"qf_marks_{i}").set_value(marks)
-        at.text_area(key=f"qf_model_{i}").set_value(model)
-    button(at, "Save rubric").click().run()
-    no_errors(at)
-    saved = deps.storage.get_rubric("bio_unit2")
-    expected = [from_simple_model_answer(m, mk, assignment_id="bio_unit2", question_id=q, prompt=p).questions[0]
-                for q, p, mk, m in answers]
-    assert saved.title == "Unit 2 quiz" and saved.version == 1
-    assert saved.questions == expected
-    assert any("Saved rubric" in s.value for s in at.success)
-
-
-def test_invalid_rubric_json_shows_readable_error(use_deps, tmp_path):
-    deps = use_deps(make_deps(tmp_path, store_rubric=False))
-    at = page("assignments")
-    bad = json.loads(RUBRIC.model_dump_json())
-    bad["questions"][0]["max_marks"] = 99
-    at.text_area(key="rubric_json_text").set_value(json.dumps(bad))
-    button(at, "Validate and save").click().run()
-    assert any("add up to 3" in e.value and "max_marks is 99" in e.value for e in at.error)
-    assert deps.storage.list_assignments() == []
-    at.text_area(key="rubric_json_text").set_value(RUBRIC.model_dump_json())
-    button(at, "Validate and save").click().run()
-    no_errors(at)
-    assert deps.storage.get_rubric(RUBRIC.assignment_id).questions == RUBRIC.questions
+        at.text_input(key=f"{prefix}_qid_{i}").set_value(qid)
+        at.text_input(key=f"{prefix}_prompt_{i}").set_value(prompt)
+        at.number_input(key=f"{prefix}_marks_{i}").set_value(marks)
+        at.text_area(key=f"{prefix}_model_{i}").set_value(model)
 
 
 # --- 8.3 submit -------------------------------------------------------------------------------
@@ -114,8 +102,8 @@ def test_submit_page_runs_the_workflow_with_progress(use_deps, tmp_path):
     sid = deps.storage.create_submission(RUBRIC.assignment_id, [PAGE], student_ref="S01").submission_id
     at = page("submit")
     no_errors(at)
-    assert any(df.value["submission"].tolist() == [sid] for df in at.dataframe)
-    button(at, "Run again").click().run()
+    assert any("submission" in df.value.columns and df.value["submission"].tolist() == [sid] for df in at.dataframe)
+    button(at, "Run assessment now").click().run()
     no_errors(at)
     assert deps.storage.get_submission(sid).status == S.PENDING_TEACHER_REVIEW
     assert any("Ready for teacher review" in s.value for s in at.success)
@@ -131,14 +119,12 @@ def test_correcting_a_flagged_extraction_and_resuming_reaches_review(use_deps, t
     at = page("extraction_review")
     no_errors(at)
     assert any("Q2: answer is unreadable" in w.value for w in at.warning)
-    assert button(at, "Save and resume grading").disabled  # no teacher name yet
-    at.text_area(key=f"ans_{run.submission_id}_v1_Q2").set_value(A2)
-    at.text_input(key="extraction_teacher").set_value("Ms Rao").run()
+    at.text_area(key=f"ans_{run.submission_id}_v1_Q2").set_value(A2).run()
     button(at, "Save and resume grading").click().run()
     no_errors(at)
     assert deps.storage.get_submission(run.submission_id).status == S.PENDING_TEACHER_REVIEW
     ext = deps.storage.get_extraction(run.submission_id)
-    assert ext.version == 2 and ext.corrected_by == "Ms Rao" and ext.answer_for("Q2").answer_text == A2
+    assert ext.version == 2 and ext.corrected_by == "Ms Rao" and ext.answer_for("Q2").answer_text == A2  # logged-in teacher
     assert len(deps.document_agent.calls) == 1
 
 
@@ -164,12 +150,10 @@ def test_review_page_shows_evidence_and_recommendation(pending):
     assert any(set(t.columns) >= {"evaluator level", "marks", "evidence verified", "judge", "recommended"} for t in tables)
 
 
-def test_approve_needs_reviewer_and_reasons_then_finalises(pending):
+def test_approve_needs_reasons_then_finalises_and_publishes(pending):
     deps, sid = pending
     at = page("teacher_review")
-    assert button(at, "Approve & Finalise").disabled
-    at.text_input(key="reviewer_name").set_value("Ms Rao").run()
-    assert not button(at, "Approve & Finalise").disabled
+    assert not button(at, "Approve & Finalise").disabled  # the reviewer is the logged-in teacher
     at.number_input(key=f"final_{sid}_Q3_C1").set_value(1.0).run()  # change a mark ...
     assert button(at, "Approve & Finalise").disabled  # ... so a reason is now required
     assert any("give a reason for Q3/C1" in c.value for c in at.caption)
@@ -183,6 +167,14 @@ def test_approve_needs_reviewer_and_reasons_then_finalises(pending):
     assert d.reviewer == "Ms Rao" and d.total == 6
     assert [(o.question_id, o.criterion_id, o.from_marks, o.to_marks) for o in d.overrides] == [("Q3", "C1", 2.0, 1.0)]
     assert any("Finalised" in h.value for h in at.subheader)
+    assert deps.storage.decision_meta(sid)["published_at"] is None  # approved, not yet visible to the student
+    at.text_area(key=f"fb_summary_{sid}").set_value("Strong work; give two reasons in Q3.")
+    button(at, "Publish result to student").click().run()
+    no_errors(at)
+    meta = deps.storage.decision_meta(sid)
+    assert meta["published_at"] and meta["published_by"] == "Ms Rao"
+    assert meta["student_feedback"]["summary"] == "Strong work; give two reasons in Q3."
+    assert any("Published to the student" in m.value for m in at.success)
 
 
 # --- 8.6 integrity ----------------------------------------------------------------------------
@@ -235,14 +227,15 @@ def test_export_matches_the_database(pending):
 
     at = page("results")
     no_errors(at)
-    assert at.dataframe[0].value.iloc[0]["total"] == 6
-    assert [m.value for m in at.metric][:1] == ["1"]
+    table = at.dataframe[-1].value
+    assert table.iloc[0]["total"] == 6 and table.iloc[0]["published"] == ""
+    assert {m.label: m.value for m in at.metric}["Finalised"] == "1"
 
 
 def test_results_page_lists_only_finalised(pending):
     at = page("results")
     no_errors(at)
-    assert any("No finalised submissions yet" in i.value for i in at.info)
+    assert any("No finalised results yet" in i.value for i in at.info)
 
 
 # --- 8.8 refresh keeps the selection ----------------------------------------------------------

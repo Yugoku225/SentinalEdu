@@ -5,6 +5,7 @@ Uploaded originals and earlier extraction versions are never overwritten.
 """
 import hashlib
 import json
+import re
 import shutil
 import sqlite3
 import uuid
@@ -114,7 +115,116 @@ CREATE TABLE IF NOT EXISTS integrity_flags (
 );
 CREATE INDEX IF NOT EXISTS idx_integrity_submission ON integrity_flags(submission_id);
 CREATE INDEX IF NOT EXISTS idx_integrity_other ON integrity_flags(other_submission_id);
+
+-- Phase 10: accounts, classes and assignments (DECISIONS D-30)
+CREATE TABLE IF NOT EXISTS users (
+    user_id       TEXT PRIMARY KEY,
+    email         TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    display_name  TEXT NOT NULL,
+    role          TEXT NOT NULL CHECK (role IN ('teacher', 'student')),
+    password_hash TEXT NOT NULL,
+    created_at    TEXT NOT NULL,
+    is_active     INTEGER NOT NULL DEFAULT 1,
+    failed_logins INTEGER NOT NULL DEFAULT 0,
+    locked_until  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS auth_sessions (
+    token_hash TEXT PRIMARY KEY,           -- SHA-256 of the token; the token itself is never stored
+    user_id    TEXT NOT NULL REFERENCES users(user_id),
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_sessions_user ON auth_sessions(user_id);
+
+CREATE TABLE IF NOT EXISTS classes (
+    class_id         TEXT PRIMARY KEY,
+    name             TEXT NOT NULL,
+    owner_teacher_id TEXT NOT NULL REFERENCES users(user_id),
+    join_code        TEXT NOT NULL UNIQUE,
+    created_at       TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS class_members (
+    class_id   TEXT NOT NULL REFERENCES classes(class_id),
+    student_id TEXT NOT NULL REFERENCES users(user_id),
+    joined_at  TEXT NOT NULL,
+    PRIMARY KEY (class_id, student_id)
+);
+
+CREATE TABLE IF NOT EXISTS assignments (
+    assignment_id        TEXT PRIMARY KEY,
+    class_id             TEXT REFERENCES classes(class_id),
+    owner_teacher_id     TEXT REFERENCES users(user_id),
+    title                TEXT NOT NULL,
+    instructions         TEXT NOT NULL DEFAULT '',
+    due_at               TEXT,
+    allow_late           INTEGER NOT NULL DEFAULT 0,
+    status               TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'closed')),
+    published_at         TEXT,
+    results_published_at TEXT,
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS assignment_staff (
+    assignment_id TEXT NOT NULL REFERENCES assignments(assignment_id),
+    teacher_id    TEXT NOT NULL REFERENCES users(user_id),
+    PRIMARY KEY (assignment_id, teacher_id)
+);
+
+CREATE TABLE IF NOT EXISTS account_events (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id    TEXT,                       -- NULL when the e-mail matched no account
+    email      TEXT NOT NULL,
+    event      TEXT NOT NULL,              -- registered | login_ok | login_failed | locked | logout | password_changed ...
+    detail     TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_account_events_user ON account_events(user_id, id);
+
+CREATE TABLE IF NOT EXISTS model_answer_files (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    assignment_id TEXT NOT NULL REFERENCES assignments(assignment_id),
+    path          TEXT NOT NULL,           -- relative to storage_dir
+    original_name TEXT NOT NULL,
+    uploaded_by   TEXT REFERENCES users(user_id),
+    uploaded_at   TEXT NOT NULL
+);
 """
+
+
+# Columns added after a table first shipped. Applied with ALTER TABLE on existing databases (D-30).
+_ADDED_COLUMNS = {
+    "submissions": {
+        "student_user_id": "TEXT REFERENCES users(user_id)",
+        "is_late": "INTEGER NOT NULL DEFAULT 0",
+        "attempt": "INTEGER NOT NULL DEFAULT 1",
+        "is_current": "INTEGER NOT NULL DEFAULT 1",
+    },
+    "teacher_decisions": {
+        "published_at": "TEXT",
+        "published_by": "TEXT",
+        "student_feedback": "TEXT",  # JSON: teacher-edited feedback shown to the student
+    },
+    "audit_log": {
+        "actor_user_id": "TEXT",
+    },
+}
+_POST_MIGRATION_INDEXES = """
+CREATE INDEX IF NOT EXISTS idx_submissions_student ON submissions(student_user_id, assignment_id);
+"""
+SAFE_SUFFIX = re.compile(r"\.[a-z0-9]{1,5}")
+
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    for table, columns in _ADDED_COLUMNS.items():
+        have = {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+        for name, decl in columns.items():
+            if name not in have:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+    conn.executescript(_POST_MIGRATION_INDEXES)
 
 
 class NotFoundError(KeyError):
@@ -160,13 +270,16 @@ class Storage:
         self.root.mkdir(parents=True, exist_ok=True)
         self.db_path = self.root / "sentinel.db"
         with self._conn() as c:
+            c.execute("PRAGMA journal_mode = WAL")  # readers do not block the writer (several users, D-30)
             c.executescript(_SCHEMA)
+            _migrate(c)
 
     @contextmanager
     def _conn(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15)  # wait for a busy writer instead of failing
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 15000")
         try:
             yield conn
             conn.commit()
@@ -179,8 +292,14 @@ class Storage:
     # --- submissions -------------------------------------------------------
 
     def create_submission(self, assignment_id: str, files: Sequence[Path | str],
-                          student_ref: str | None = None) -> Submission:
-        """Copy the uploaded files into storage/uploads/<submission_id>/ and record the submission."""
+                          student_ref: str | None = None, *, student_user_id: str | None = None,
+                          is_late: bool = False) -> Submission:
+        """Copy the uploaded files into storage/uploads/<submission_id>/ and record the submission.
+
+        Files are stored as pageNN.<ext>: the original file name is dropped, so it can never reach
+        Gemini prompts or the file system unsanitised (D-30). When a student account resubmits to the
+        same assignment, the earlier attempt stops being current, in the same transaction.
+        """
         sources = [Path(f) for f in files]
         if not sources:
             raise ValueError("a submission needs at least one file")
@@ -193,17 +312,37 @@ class Storage:
         upload_dir.mkdir(parents=True)
         stored = []
         for page, src in enumerate(sources, start=1):
-            dest = upload_dir / f"page{page:02d}_{src.name}"
+            suffix = src.suffix.lower()
+            dest = upload_dir / f"page{page:02d}{suffix if SAFE_SUFFIX.fullmatch(suffix) else '.bin'}"
             shutil.copyfile(src, dest)
             stored.append(str(dest.relative_to(self.root)))
 
-        sub = Submission(submission_id=submission_id, assignment_id=assignment_id, student_ref=student_ref,
-                         files=stored, file_sha256=sha256_files([self.path(f) for f in stored]))
+        try:
+            return self._insert_submission(submission_id, assignment_id, student_ref, stored, student_user_id, is_late)
+        except Exception:
+            shutil.rmtree(upload_dir, ignore_errors=True)  # no orphaned files when the database refuses the row
+            raise
+
+    def _insert_submission(self, submission_id: str, assignment_id: str, student_ref: str | None, stored: list[str],
+                           student_user_id: str | None, is_late: bool) -> Submission:
         with self._conn() as c:
+            attempt = 1
+            if student_user_id:
+                (prev,) = c.execute("SELECT COALESCE(MAX(attempt), 0) FROM submissions "
+                                    "WHERE assignment_id = ? AND student_user_id = ?",
+                                    (assignment_id, student_user_id)).fetchone()
+                attempt = prev + 1
+                c.execute("UPDATE submissions SET is_current = 0 WHERE assignment_id = ? AND student_user_id = ?",
+                          (assignment_id, student_user_id))
+            sub = Submission(submission_id=submission_id, assignment_id=assignment_id, student_ref=student_ref,
+                             files=stored, file_sha256=sha256_files([self.path(f) for f in stored]),
+                             student_user_id=student_user_id, is_late=is_late, attempt=attempt, is_current=True)
             c.execute(
-                "INSERT INTO submissions VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (sub.submission_id, sub.assignment_id, sub.student_ref, json.dumps(sub.files),
-                 sub.file_sha256, sub.status.value, sub.created_at.isoformat()),
+                "INSERT INTO submissions (submission_id, assignment_id, student_ref, files, file_sha256, status, "
+                "created_at, student_user_id, is_late, attempt, is_current) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (sub.submission_id, sub.assignment_id, sub.student_ref, json.dumps(sub.files), sub.file_sha256,
+                 sub.status.value, sub.created_at.isoformat(), sub.student_user_id, int(sub.is_late), sub.attempt,
+                 int(sub.is_current)),
             )
         return sub
 
@@ -256,7 +395,7 @@ class Storage:
                                   (extraction.submission_id,)).fetchone()
             saved = extraction.model_copy(update={"version": latest + 1})
             c.execute(
-                "INSERT INTO extractions VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO extractions (submission_id, version, engine, corrected_by, payload, created_at) VALUES (?, ?, ?, ?, ?, ?)",
                 (saved.submission_id, saved.version, saved.engine, saved.corrected_by,
                  saved.model_dump_json(), _now()),
             )
@@ -295,7 +434,7 @@ class Storage:
             (latest,) = c.execute("SELECT COALESCE(MAX(version), 0) FROM rubrics WHERE assignment_id = ?",
                                   (rubric.assignment_id,)).fetchone()
             saved = rubric.model_copy(update={"version": latest + 1})
-            c.execute("INSERT INTO rubrics VALUES (?, ?, ?, ?, ?)",
+            c.execute("INSERT INTO rubrics (assignment_id, version, title, payload, created_at) VALUES (?, ?, ?, ?, ?)",
                       (saved.assignment_id, saved.version, saved.title, saved.model_dump_json(), _now()))
         return saved
 
@@ -324,7 +463,7 @@ class Storage:
         saved = evaluation.model_copy(update={"evaluation_id": uuid.uuid4().hex[:12]})
         with self._conn() as c:
             c.execute(
-                "INSERT INTO evaluations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO evaluations (evaluation_id, submission_id, extraction_version, model_id, prompt_version, total, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (saved.evaluation_id, saved.submission_id, saved.extraction_version, saved.model_id,
                  saved.prompt_version, saved.total, saved.model_dump_json(), _now()),
             )
@@ -356,7 +495,7 @@ class Storage:
         saved = report.model_copy(update={"judge_id": uuid.uuid4().hex[:12]})
         with self._conn() as c:
             c.execute(
-                "INSERT INTO judge_reports VALUES (?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO judge_reports (judge_id, submission_id, evaluation_id, model_id, recommended_total, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (saved.judge_id, saved.submission_id, saved.evaluation_id, saved.model_id,
                  saved.recommended_total, saved.model_dump_json(), _now()),
             )
@@ -440,7 +579,8 @@ class Storage:
                             (SubmissionStatus.FINALIZED.value, sub.submission_id, SubmissionStatus.PENDING_TEACHER_REVIEW.value))
             if cur.rowcount != 1:
                 raise FinalizationError(f"{sub.submission_id} changed status while finalising")
-            c.execute("INSERT INTO teacher_decisions VALUES (?, ?, ?, ?, ?, ?, ?)",
+            c.execute("INSERT INTO teacher_decisions (submission_id, reviewer, total, judge_id, evaluation_id, payload, "
+                      "approved_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                       (sub.submission_id, decision.reviewer, decision.total,
                        report.judge_id if report else None, evaluation.evaluation_id if evaluation else None,
                        decision.model_dump_json(), decision.approved_at.isoformat()))
@@ -509,3 +649,35 @@ class Storage:
         with self._conn() as c:
             rows = c.execute("SELECT payload FROM integrity_flags WHERE assignment_id = ? ORDER BY id", (assignment_id,)).fetchall()
         return [IntegrityFlag.model_validate_json(r["payload"]) for r in rows]
+
+    # --- publication of results (Phase 10) ------------------------------------
+
+    def decision_meta(self, submission_id: str) -> dict | None:
+        """published_at / published_by / student_feedback (parsed) for a finalised submission."""
+        with self._conn() as c:
+            row = c.execute("SELECT published_at, published_by, student_feedback FROM teacher_decisions "
+                            "WHERE submission_id = ?", (submission_id,)).fetchone()
+        if row is None:
+            return None
+        return {"published_at": row["published_at"], "published_by": row["published_by"],
+                "student_feedback": json.loads(row["student_feedback"]) if row["student_feedback"] else None}
+
+    def set_student_feedback(self, submission_id: str, feedback: dict) -> None:
+        with self._conn() as c:
+            row = c.execute("SELECT published_at FROM teacher_decisions WHERE submission_id = ?", (submission_id,)).fetchone()
+            if row is None:
+                raise NotFoundError(f"decision for {submission_id}")
+            if row["published_at"]:
+                raise FinalizationError("Feedback cannot be changed after the result is published.")
+            c.execute("UPDATE teacher_decisions SET student_feedback = ? WHERE submission_id = ?",
+                      (json.dumps(feedback), submission_id))
+
+    def publish_decision(self, submission_id: str, published_by: str) -> bool:
+        """Make a finalised result visible to the student. Returns False if it was already published."""
+        with self._conn() as c:
+            cur = c.execute("UPDATE teacher_decisions SET published_at = ?, published_by = ? "
+                            "WHERE submission_id = ? AND published_at IS NULL", (_now(), published_by, submission_id))
+            if cur.rowcount == 0 and c.execute("SELECT 1 FROM teacher_decisions WHERE submission_id = ?",
+                                               (submission_id,)).fetchone() is None:
+                raise NotFoundError(f"decision for {submission_id}")
+        return cur.rowcount == 1

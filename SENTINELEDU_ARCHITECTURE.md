@@ -531,6 +531,15 @@ STORAGE_DIR=storage
 
 ## 10. Streamlit Information Architecture
 
+**Phase 10 (role-based dashboards, D-30):** these replace the single interface below.
+- `streamlit_app.py` registers pages according to the logged-in role:
+  - **logged out:** Log in / register;
+  - **teacher:** Classes & Assignments, Rubric & References, Submissions & Agents, Extraction Review, Teacher Review, Integrity, Results & Publishing, and the Legacy Evaluator;
+  - **student:** My Assignments and My Results.
+- Pages call `services/teacher_portal.py` or `services/student_portal.py`, which check role and ownership and call the existing services.
+- `ui/worker.py` runs the unchanged workflow in the background for student uploads.
+- The original single-teacher page set is described below for reference.
+
 `streamlit_app.py` uses `st.navigation`:
 
 | Page | Purpose |

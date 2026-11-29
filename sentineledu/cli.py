@@ -5,6 +5,8 @@
   python -m sentineledu.cli resume <submission_id>          # re-run after a correction, or retry
   python -m sentineledu.cli status <submission_id>          # status, totals and the audit trail
   python -m sentineledu.cli rubric-import data/rubrics/sample_rubric.json
+  python -m sentineledu.cli create-teacher --email t@school.org --name "Ms Rao"   # prompts for the password
+  python -m sentineledu.cli set-password --email t@school.org
 
 The summary JSON goes to stdout; per-step timings go to stderr.
 """
@@ -48,6 +50,17 @@ def _import_rubric(storage: Storage, path: Path, assignment_id: str | None) -> s
     return rubric.assignment_id
 
 
+def _read_password(from_stdin: bool) -> str:
+    if from_stdin:
+        return sys.stdin.readline().rstrip("\n")
+    import getpass
+    first = getpass.getpass("Password: ")
+    if first != getpass.getpass("Repeat password: "):
+        print("error: the passwords do not match", file=sys.stderr)
+        raise SystemExit(2)
+    return first
+
+
 def _print_timings(run: AssessmentRun) -> None:
     print(f"\nSubmission {run.submission_id} ({run.assignment_id}) -> {run.status.value}   run {run.run_id}", file=sys.stderr)
     print(f"{'step':24} {'status':9} {'ms':>8}  model", file=sys.stderr)
@@ -80,6 +93,15 @@ def _main(argv: list[str] | None = None) -> int:
     ri = sub.add_parser("rubric-import", help="validate and store a rubric")
     ri.add_argument("path", type=Path)
 
+    ct = sub.add_parser("create-teacher", help="create a teacher account (teachers cannot self-register)")
+    ct.add_argument("--email", required=True)
+    ct.add_argument("--name", required=True)
+    ct.add_argument("--password-stdin", action="store_true", help="read the password from stdin instead of prompting")
+
+    sp = sub.add_parser("set-password", help="reset a user's password (signs them out everywhere)")
+    sp.add_argument("--email", required=True)
+    sp.add_argument("--password-stdin", action="store_true")
+
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     logs_to_stderr()
@@ -89,6 +111,31 @@ def _main(argv: list[str] | None = None) -> int:
     settings = Settings()
     storage = Storage(settings)
     try:
+        if args.command in ("create-teacher", "set-password"):
+            from sentineledu.services.auth import AuthError, AuthService
+            auth = AuthService(storage)
+            password = _read_password(args.password_stdin)
+            try:
+                if args.command == "create-teacher":
+                    from sentineledu.services.courses import CourseService
+                    first = not auth.list_users("teacher")
+                    user = auth.create_user(args.email, password, args.name, "teacher")
+                    adopted = CourseService(storage).adopt_unowned_assignments(user.user_id) if first else []
+                    if adopted:
+                        print(f"The first teacher now owns the existing assignment(s): {', '.join(adopted)}", file=sys.stderr)
+                    print(json.dumps({"user_id": user.user_id, "email": user.email, "role": user.role,
+                                      "adopted_assignments": adopted}), file=_OUT)
+                else:
+                    user = auth.find_by_email(args.email)
+                    if user is None:
+                        raise AuthError(f"No account with e-mail {args.email}.")
+                    auth.set_password(user.user_id, password)
+                    print(json.dumps({"user_id": user.user_id, "password_reset": True}), file=_OUT)
+            except AuthError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 2
+            return 0
+
         if args.command == "rubric-import":
             print(json.dumps({"assignment_id": _import_rubric(storage, args.path, None)}), file=_OUT)
             return 0

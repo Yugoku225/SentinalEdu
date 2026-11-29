@@ -10,23 +10,25 @@ from sentineledu.schemas.submission import SubmissionStatus as S
 from sentineledu.services.documents import detect_kind
 from sentineledu.services.extraction_review import AnswerEdit, extraction_gate
 from sentineledu.services.storage import IllegalTransitionError
+from sentineledu.ui import auth as auth_ui
 from sentineledu.ui import components, state
-from sentineledu.workflow.actions import submit_correction
 
 st.title("Extraction Review")
+portal = auth_ui.teacher_portal()  # stops the page unless a teacher is logged in (D-30)
 deps = state.deps()
 storage = deps.storage
 
-assignment = state.pick_assignment()
+assignment = state.pick_assignment(portal.assignments())
 if not assignment:
     st.stop()
+state.require_rubric(portal, assignment)
 
-subs = [s for s in storage.list_submissions(assignment) if storage.latest_extraction(s.submission_id) is not None]
+subs = [s for s in portal.submissions(assignment, current_only=True) if storage.latest_extraction(s.submission_id) is not None]
 order = {S.NEEDS_EXTRACTION_REVIEW: 0, S.EXTRACTED: 1, S.PENDING_TEACHER_REVIEW: 2, S.EVALUATED: 3, S.FINALIZED: 4}
 subs.sort(key=lambda s: (order.get(s.status, 5), s.created_at))
 waiting = sum(s.status == S.NEEDS_EXTRACTION_REVIEW for s in subs)
 st.caption(f"{waiting} submission(s) waiting for a transcription check.")
-sub = state.pick_submission(subs)
+sub = state.pick_submission(subs, label_for=portal.student_name)
 if sub is None:
     st.info("No transcribed submissions in this assignment yet.")
     st.stop()
@@ -75,23 +77,21 @@ with right:
     unmatched = st.text_area("Writing not matched to any question (move it into an answer above, then clear it)",
                              value=ext.unmatched_text, height=90, key=f"unmatched_{sub.submission_id}_v{ext.version}",
                              disabled=not editable)
-    teacher = st.text_input("Your name", key="extraction_teacher", disabled=not editable)
 
     if editable:
         changed = [q for q, t in texts.items() if t != (ext.answer_for(q).answer_text if ext.answer_for(q) else "")]
         st.caption(f"{len(changed)} answer(s) edited." + ("" if changed else " Saving with no edits confirms the transcription as correct."))
-        if st.button("Save and resume grading", type="primary", disabled=not teacher.strip()):
+        if st.button("Save and resume grading", type="primary"):
             try:
                 edits = [AnswerEdit(question_id=q, answer_text=texts[q]) for q in changed]
-                saved = submit_correction(storage, sub.submission_id, edits, teacher.strip(), unmatched_text=unmatched)
+                saved = portal.correct_extraction(sub.submission_id, edits, unmatched_text=unmatched)
             except IllegalTransitionError as e:
                 st.error(str(e))
                 st.stop()
             st.success(f"Saved extraction v{saved.version}.")
             run = components.run_with_progress(sub.submission_id, deps, "Resuming the assessment")
             components.show_run_outcome(run)
-        if not teacher.strip():
-            st.caption("Enter your name to save.")
+        st.caption(f"Saved as corrected by {portal.user.display_name}.")
     else:
         st.info(f"This submission is {sub.status.value}; its transcription can no longer be edited.")
 

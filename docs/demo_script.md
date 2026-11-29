@@ -3,6 +3,11 @@
 About 10 minutes. It follows the success criteria in MASTER_PLAN §9.
 
 ## Before the audience arrives
+`seed_demo.py` now creates accounts and prints their logins:
+- the teacher: `demo.teacher@example.com`;
+- the students S01–S05: `s01@example.com` … `s05@example.com`.
+
+Pass `--teacher-password` and `--student-password` to choose the passwords yourself. Open two browser windows, one logged in as the teacher and one as a student (for example S03), to show both dashboards.
 
 ```bash
 python scripts/seed_demo.py --reset     # 3-6 min live; much faster on re-runs (cached)
@@ -54,11 +59,20 @@ The pages are synthetic, rendered from handwriting fonts. For a real demo, uploa
 - On the heatmap, note that correct answers are naturally similar. The flag fires because these two are far closer to *each other* than to the notes.
 - The marks are untouched; the decision is the teacher's.
 
-**7. Export (30 s).** Go to **Results & Export**. Only approved submissions appear. Download the CSV, and the JSON with feedback and reasons (success criterion 7).
+**6b. The student's view (1 min).** In the student window, open **My Assignments**: the instructions, the deadline and the upload status. Then open **My Results**: still empty.
+
+**7. Publish and export (1 min).** Go to **Results & Publishing**. Press **Publish … approved result(s) to students**. In the student window, click **My Results** again; don't refresh, because a refresh logs you out. It now shows the marks and the teacher-approved feedback, with no AI reasoning. Back on the teacher side, only approved submissions appear in the table. Download the CSV, and the JSON with feedback and reasons (success criterion 7).
 
 **8. The numbers (1 min).** Open `docs/results.md`. It shows OCR accuracy against TrOCR, grading agreement against the legacy grader, Judge error detection, and integrity calibration (success criterion 9). Be clear which numbers come from the synthetic set and which come from the real gold set.
 
+## Rehearse the day before, demo for free
+
+Gemini answers are cached by exactly what was sent. Once a demo folder has been seeded live, re-seeding it reuses every answer. On 2026-11-29 a re-seed into `storage/demo_rehearsal` from the cached answers made **0 Gemini calls and took 12 s**.
+1. **The day before:** seed live once (about 14 requests), or reuse `storage/demo_live/`.
+2. **On the day:** run `python scripts/seed_demo.py --storage-dir storage/demo_live --reset` for a clean copy at no cost. Then run `STORAGE_DIR=storage/demo_live streamlit run streamlit_app.py`.
+3. **Only two things during the demo call Gemini:** correcting Ben (2 requests) and any live upload (3). If Gemini is slow, carry on with the pre-graded students and retry later from **Submissions & Agents**.
+
 ## If something goes wrong
 
-- **"Gemini could not…" / 429 / 503 errors.** The free tier allows 20 requests per day per model, and the fallback model is often overloaded. Re-run later from **Submit → Retry a stopped submission**. Finished calls are cached.
+- **"Gemini could not…" / 429 / 503 errors.** The free tier allows 20 requests per day per model, and the fallback model is often overloaded. Re-run later from **Submissions & Agents → Retry assessment**. Finished calls are cached.
 - **Want a clean slate?** Run `python scripts/seed_demo.py --reset`. It keeps the response cache, so it costs nothing extra.

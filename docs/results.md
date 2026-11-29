@@ -227,3 +227,47 @@ _Pending task 1.6: plant 3–4 copied pairs among the real pages and re-run the 
 | Server start | `/_stcore/health` returns `ok` |
 
 Still manual: a person walking through MASTER_PLAN §9 steps 1–8 in a browser, including a refresh mid-review.
+
+## Phase 10 — Student & Teacher Dashboards (2026-11-21)
+
+An enhancement on top of Phases 1–9. The three agents, the Agno workflow, OCR and the scoring rules are unchanged (D-30).
+
+| Area | Tests | What they prove |
+|---|---|---|
+| R1 Schema and storage | 8 | an older database migrates with every row intact (also checked on the two real databases, backed up first); WAL mode is on; uploads are renamed `pageNN.<ext>`, so original names never reach Gemini; resubmissions are numbered; 8 threads write at once without errors |
+| R2 Accounts | 17 | salted scrypt hashes; one generic login error; lockout and unlock; tokens stored hashed, expire, and can be revoked; a password change signs you out everywhere; names cannot carry markup; CLI `create-teacher` and `set-password` |
+| R3 Classes and assignments | 7 | join codes (a wrong code means no account); draft → published → closed; deadlines and the late policy; co-teachers; model-answer files; existing assignments are adopted by the first teacher |
+| R4 Portals | 13 | every teacher and student method refuses another user's ids with the same message as for missing ids; students never receive agent reasoning, flags, model answers or unpublished marks (checked with marker strings) |
+| R5 Login and navigation | 24 | logged out, only the login page exists; every page refuses anonymous visitors and the wrong role; logout and disabled accounts revoke sessions |
+| R6 Teacher editor | 14 | classes, ➕ New assignment with a duplicate warning as you type, rubric create and update locked to the assignment, publish needing a class and a rubric, co-teachers; another teacher sees nothing, even with ids in the URL |
+| R7/R11 Student pages | 15 | published assignments only; upload status; deadline and late handling; joining a class; results visible only after publication, without internal reasoning or the teacher's override reasons; history |
+| R8 Background worker | 5 | uploads graded in the background; replaced attempts skipped; recovery after a restart; one failure doesn't stop the worker; queueing twice never grades twice |
+| R9 Teacher review pages | 9 page tests plus the URL tests | approval and corrections recorded under the logged-in teacher; per-result publishing; the agent monitor |
+| R10 Publishing and summary | 6 | publish all approved results (never unapproved ones); class summary with averages, per-question figures, a distribution and who hasn't submitted; a page without a rubric shows a note instead of crashing |
+| Security pass | 3 | **two fixes**: student names were reaching the Judge prompt through duplicate flags; display names could carry Markdown |
+
+**Total:** 426 offline tests pass with the network blocked, and the 3 legacy tests pass.
+
+### Live run (2026-11-28, `gemini-3.5-flash`; the fallback model was returning 503)
+`python scripts/seed_demo.py --storage-dir storage/demo_live --reset`
+
+| Student | Result | Seconds |
+|---|---|---|
+| Asha | PENDING_TEACHER_REVIEW, 7 → 7 | 430 (retries while Gemini was overloaded) |
+| Ben | NEEDS_EXTRACTION_REVIEW: "Q2: answer is unreadable" | 66 |
+| Cara | PENDING_TEACHER_REVIEW, 7 → 7 | 118 |
+| Dev | PENDING_TEACHER_REVIEW, 7 → 7 | 157 |
+| Esha | PENDING_TEACHER_REVIEW, 6 → 6, flagged `NEAR_DUPLICATE` and `SIMILAR` against Dev | 92 |
+
+The seed took 872 s in total, **over the 10-minute target** of task 9.6, because of Gemini load (it was 286 s on 2026-11-21). Every Judge report came from Gemini, none from the checks-only fallback.
+
+Then, through the portals:
+- the teacher approved Asha (reviewer recorded as "Ms Demo") and published;
+- Asha saw 7/7, the teacher-approved feedback and the comment, with none of rationale, verdict, flag, judge or evidence in what she received;
+- Ben got "Not found, or you do not have access to it." for Asha's result, and saw his own upload as "With your teacher".
+
+### Live end-to-end test (task 9.3), 2026-11-29
+`pytest -m live tests/e2e/`: **3 passed in 102 s**. Each test runs one synthetic submission (clean, smudged, blank answer) through `python -m sentineledu.cli assess` in a subprocess with a fresh database. It checks the step order, the end status (teacher review or the transcription check), marks within the rubric, one audit row per step, the CLI's JSON output, and that nothing is finalised without a teacher.
+
+### Demo rehearsal from the cache, 2026-11-29
+Re-seeding the demo from `storage/demo_live`'s cached Gemini answers made **0 Gemini calls** (13 cache hits) and took **12 s**, with every student in the expected state.

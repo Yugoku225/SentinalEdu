@@ -71,3 +71,15 @@ def test_paraphrased_answers_flagged_and_marks_unchanged(tmp_path):
 
     # 7.4 acceptance: the duplicate changes nothing about the marks.
     assert marks(deps, b.submission_id) == marks(alone, b_alone.submission_id)
+
+
+def test_student_names_never_reach_the_judge_prompt(tmp_path):
+    """Security pass (Phase 10 R12): duplicate flags name students; the Judge prompt (sent to Gemini) must not."""
+    deps = make_deps(tmp_path, doc=[doc_draft()], ev=[eval_draft(), eval_draft()], jd=[judge_draft(), judge_draft()])
+    assess_files(RUBRIC.assignment_id, [PAGE], deps, student_ref="Priya Sharma")
+    second = assess_files(RUBRIC.assignment_id, [PAGE], deps, student_ref="Rahul Verma")
+    prompt = deps.judge_agent.calls[1]["input"]
+    assert "EXACT_DUPLICATE" in prompt and "resembles another submission" in prompt
+    assert "Priya" not in prompt and "Rahul" not in prompt
+    teacher_view = deps.storage.integrity_flags(second.submission_id)
+    assert "Priya Sharma" in teacher_view[0].message  # the teacher still sees who it is
